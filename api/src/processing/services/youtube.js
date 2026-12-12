@@ -4,7 +4,8 @@ import ivm from "isolated-vm";
 import { fetch, Request } from "undici";
 import { Innertube, Platform, Session, UniversalCache } from "youtubei.js";
 
-import { env } from "../../config.js";
+import { env, genericUserAgent } from "../../config.js";
+import { logger } from "../../util/logger.js";
 import { getCookie } from "../cookie/manager.js";
 import { createStream } from "../../stream/manage.js";
 import { getYouTubeSession } from "../helpers/youtube-session.js";
@@ -61,6 +62,35 @@ const hlsCodecList = {
 }
 
 const clientsWithNoCipher = ['IOS', 'ANDROID', 'YTSTUDIO_ANDROID', 'YTMUSIC_ANDROID'];
+
+// client used when we fall back to HLS because googlevideo rejected the
+// regular adaptive format urls. on some videos every https format returns
+// 403 (they're effectively SABR-only), and IOS doesn't return an HLS manifest
+// for them either, but VISIONOS still does.
+const HLS_FALLBACK_CLIENT = "VISIONOS";
+
+const log = logger.child({ module: "youtube" });
+
+// returns the http status googlevideo gives us for a format url,
+// or undefined if the request itself failed
+const probeFormatUrl = async (url, dispatcher) => {
+    if (!url) return;
+
+    try {
+        const res = await fetch(url, {
+            method: "HEAD",
+            headers: {
+                "user-agent": genericUserAgent,
+                accept: "*/*",
+                origin: "https://www.youtube.com",
+                referer: "https://www.youtube.com",
+            },
+            dispatcher,
+            signal: AbortSignal.timeout(5000),
+        });
+        return res.status;
+    } catch {}
+}
 
 const videoQualities = [144, 240, 360, 480, 720, 1080, 1440, 2160, 4320];
 
@@ -295,7 +325,7 @@ const fetchPost = async (yt, o) => {
     }
 }
 
-export default async function (o) {
+export default async function youtube(o) {
     const quality = o.quality === "max" ? 9000 : Number(o.quality);
 
     let useHLS = o.youtubeHLS;
@@ -307,7 +337,7 @@ export default async function (o) {
     }
 
     if (useHLS) {
-        innertubeClient = "IOS";
+        innertubeClient = o.hlsFallback ? HLS_FALLBACK_CLIENT : "IOS";
     }
 
     // iOS client doesn't have adaptive formats of resolution >1080p,
@@ -708,6 +738,40 @@ export default async function (o) {
         innertubeClient
     };
 
+    // some videos have every https format url rejected by googlevideo (403),
+    // which used to end up as a silently empty tunnel. if that happens, retry
+    // the whole request over HLS with a client that still provides a manifest.
+    const tryHlsFallback = async (formatUrls) => {
+        if (useHLS || o.hlsFallback || !env.ytHlsFallback) return;
+
+        const statuses = await Promise.all(
+            formatUrls.map(url => probeFormatUrl(url, o.dispatcher))
+        );
+        if (!statuses.includes(403)) return;
+
+        log.info(
+            { id: o.id, client: innertubeClient, statuses },
+            "googlevideo rejected format urls, falling back to HLS"
+        );
+
+        const fallback = await youtube({
+            ...o,
+            youtubeHLS: true,
+            hlsFallback: true,
+            innertubeClient: undefined,
+            itag: undefined,
+            // HLS manifests don't have av1
+            codec: o.codec === "av1" ? "vp9" : o.codec,
+        });
+
+        if (fallback?.error) {
+            log.warn({ id: o.id, error: fallback.error }, "HLS fallback failed");
+            return;
+        }
+
+        return fallback;
+    }
+
     if (audio && o.isAudioOnly) {
         let bestAudio = codec === "h264" ? "m4a" : "opus";
         let urls = audio.url;
@@ -717,9 +781,12 @@ export default async function (o) {
             urls = audio.uri;
         }
 
-        if (!clientsWithNoCipher.includes(innertubeClient) && innertube) {
+        if (!useHLS && !clientsWithNoCipher.includes(innertubeClient) && innertube) {
             urls = await audio.decipher(innertube.session.player);
         }
+
+        const fallback = await tryHlsFallback([urls]);
+        if (fallback) return fallback;
 
         let cover = `https://i.ytimg.com/vi/${o.id}/maxresdefault.jpg`;
         const testMaxCover = await fetch(cover, { dispatcher: o.dispatcher })
@@ -772,6 +839,9 @@ export default async function (o) {
                 video = video.url;
                 audio = audio.url;
             }
+
+            const fallback = await tryHlsFallback([video, audio]);
+            if (fallback) return fallback;
         }
 
         filenameAttributes.qualityLabel = `${resolution}p`;

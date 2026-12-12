@@ -71,6 +71,7 @@ this document is not final and will expand over time. feel free to improve it!
 | YOUTUBE_ALLOW_BETTER_AUDIO       | `1`                      |
 | ENABLE_DEPRECATED_YOUTUBE_HLS    | `key`                    |
 | YOUTUBE_PLAYER_ID                | `abcdefff`               |
+| YOUTUBE_HLS_FALLBACK             | `0`                      |
 
 [*view details*](#service-specific)
 
@@ -297,3 +298,8 @@ the value is a string: `never` (default), `key`, or `always`:
 - when the var is not defined or set to `never`, `youtubeHLS` in POST requests will be ignored.
 - when set to `key`, only requests from api-key clients will be able to use `youtubeHLS` in POST requests.
 - when set to `always`, all requests will be able to use `youtubeHLS` in POST requests.
+
+### YOUTUBE_HLS_FALLBACK
+when enabled (default), cobalt checks the selected youtube format urls with a `HEAD` request before creating a tunnel. if googlevideo rejects them with `403` (some videos are effectively SABR-only and every https format url is refused), cobalt retries the request over HLS using the `VISIONOS` client instead of returning an empty file. set to `0` to disable.
+
+the value is a number, either `0` or `1`.
